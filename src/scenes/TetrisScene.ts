@@ -29,6 +29,8 @@ const PANEL_RADIUS = 8;
 const DROP_START_MS = 850;
 const SOFT_DROP_MS = 45;
 const LOCK_DELAY_MS = 420;
+const LINE_CLEAR_LOCK_DELAY_MS = 90;
+const CLEAR_ANIMATION_MS = 280;
 const HIGH_SCORE_KEY = "phaser-tetris-high-score";
 
 const COLORS: Record<PieceType, number> = {
@@ -98,6 +100,8 @@ export class TetrisScene extends Phaser.Scene {
   private isSoftDropping = false;
   private isPaused = false;
   private isGameOver = false;
+  private isClearing = false;
+  private clearingRows = new Set<number>();
   private touchState: TouchState | null = null;
 
   private boardLayer!: Phaser.GameObjects.Container;
@@ -129,8 +133,20 @@ export class TetrisScene extends Phaser.Scene {
   }
 
   update(_time: number, delta: number): void {
-    if (this.isPaused || this.isGameOver || !this.current) {
+    if (this.isPaused || this.isGameOver || this.isClearing || !this.current) {
       return;
+    }
+
+    const isGrounded = this.collides(this.current, 0, 1);
+    if (isGrounded) {
+      const lockDelay = this.wouldCurrentPieceCompleteLine()
+        ? LINE_CLEAR_LOCK_DELAY_MS
+        : LOCK_DELAY_MS;
+      this.lockTimer += delta;
+      if (this.lockTimer >= lockDelay) {
+        this.lockPiece();
+        return;
+      }
     }
 
     const dropInterval = this.isSoftDropping
@@ -141,15 +157,11 @@ export class TetrisScene extends Phaser.Scene {
     if (this.dropTimer >= dropInterval) {
       this.dropTimer = 0;
       if (!this.tryMove(0, 1)) {
-        this.lockTimer += dropInterval;
-        if (this.lockTimer >= LOCK_DELAY_MS) {
-          this.lockPiece();
-        }
+        return;
       } else {
         if (this.isSoftDropping) {
           this.addScore(1);
         }
-        this.lockTimer = 0;
       }
     }
   }
@@ -376,6 +388,8 @@ export class TetrisScene extends Phaser.Scene {
     this.isSoftDropping = false;
     this.isPaused = false;
     this.isGameOver = false;
+    this.isClearing = false;
+    this.clearingRows.clear();
     this.statusText.setText("");
 
     while (this.nextQueue.length < 5) {
@@ -467,7 +481,7 @@ export class TetrisScene extends Phaser.Scene {
   }
 
   private tryMove(dx: number, dy: number): boolean {
-    if (!this.current || this.isPaused || this.isGameOver) {
+    if (!this.current || this.isPaused || this.isGameOver || this.isClearing) {
       return false;
     }
     if (this.collides(this.current, dx, dy)) {
@@ -484,7 +498,7 @@ export class TetrisScene extends Phaser.Scene {
   }
 
   private rotateCurrent(direction: 1 | -1): void {
-    if (!this.current || this.isPaused || this.isGameOver) {
+    if (!this.current || this.isPaused || this.isGameOver || this.isClearing) {
       return;
     }
     if (this.current.type === "O") {
@@ -510,7 +524,7 @@ export class TetrisScene extends Phaser.Scene {
   }
 
   private hardDrop(): void {
-    if (!this.current || this.isPaused || this.isGameOver || !this.ghost) {
+    if (!this.current || this.isPaused || this.isGameOver || this.isClearing || !this.ghost) {
       return;
     }
     const distance = this.ghost.y - this.current.y;
@@ -520,7 +534,7 @@ export class TetrisScene extends Phaser.Scene {
   }
 
   private holdCurrentPiece(): void {
-    if (!this.current || !this.canHold || this.isPaused || this.isGameOver) {
+    if (!this.current || !this.canHold || this.isPaused || this.isGameOver || this.isClearing) {
       return;
     }
 
@@ -538,7 +552,7 @@ export class TetrisScene extends Phaser.Scene {
   }
 
   private togglePause(): void {
-    if (this.isGameOver) {
+    if (this.isGameOver || this.isClearing) {
       return;
     }
     this.isPaused = !this.isPaused;
@@ -556,28 +570,122 @@ export class TetrisScene extends Phaser.Scene {
       }
     });
 
-    const cleared = this.clearLines();
-    if (cleared > 0) {
-      const lineScores = [0, 100, 300, 500, 800];
-      this.lines += cleared;
-      this.level = Math.floor(this.lines / 10) + 1;
-      this.addScore(lineScores[cleared] * this.level);
+    this.current = null;
+    this.ghost = null;
+    this.renderAll();
+
+    const completedRows = this.findCompletedRows();
+    if (completedRows.length > 0) {
+      this.playLineClearAnimation(completedRows);
+      return;
     }
 
     this.spawnPiece();
   }
 
-  private clearLines(): number {
-    let cleared = 0;
+  private findCompletedRows(): number[] {
+    const rows: number[] = [];
     for (let y = ROWS - 1; y >= 0; y -= 1) {
       if (this.board[y].every(Boolean)) {
-        this.board.splice(y, 1);
-        this.board.unshift(Array<Cell>(COLS).fill(0));
-        cleared += 1;
-        y += 1;
+        rows.push(y);
       }
     }
-    return cleared;
+    return rows;
+  }
+
+  private clearCompletedRows(rows: number[]): void {
+    const rowSet = new Set(rows);
+    this.board = this.board.filter((_row, y) => !rowSet.has(y));
+    while (this.board.length < ROWS) {
+      this.board.unshift(Array<Cell>(COLS).fill(0));
+    }
+  }
+
+  private wouldCurrentPieceCompleteLine(): boolean {
+    if (!this.current) {
+      return false;
+    }
+
+    const occupiedCounts = this.board.map((row) => row.filter(Boolean).length);
+    this.forEachCell(this.current, (boardX, boardY) => {
+      if (boardY >= 0 && boardX >= 0 && boardX < COLS) {
+        occupiedCounts[boardY] += 1;
+      }
+    });
+
+    return occupiedCounts.some((count) => count >= COLS);
+  }
+
+  private playLineClearAnimation(rows: number[]): void {
+    this.isClearing = true;
+    this.clearingRows = new Set(rows);
+    this.statusText.setText("");
+    this.renderBoard();
+
+    rows.forEach((rowY, rowIndex) => {
+      this.board[rowY].forEach((color, x) => {
+        const blockX = BOARD_X + x * CELL;
+        const blockY = BOARD_Y + rowY * CELL;
+        this.addBlockExplosion(blockX, blockY, color || 0xffffff, rowIndex * 35);
+      });
+    });
+
+    this.time.delayedCall(CLEAR_ANIMATION_MS, () => {
+      const cleared = rows.length;
+      const lineScores = [0, 100, 300, 500, 800];
+
+      this.clearCompletedRows(rows);
+      this.clearingRows.clear();
+      this.lines += cleared;
+      this.level = Math.floor(this.lines / 10) + 1;
+      this.addScore(lineScores[cleared] * this.level);
+      this.isClearing = false;
+      this.spawnPiece();
+    });
+  }
+
+  private addBlockExplosion(x: number, y: number, color: number, delay: number): void {
+    const centerX = x + CELL / 2;
+    const centerY = y + CELL / 2;
+    const shardGrid = 4;
+    const shardStep = (CELL - 6) / shardGrid;
+
+    for (let row = 0; row < shardGrid; row += 1) {
+      for (let col = 0; col < shardGrid; col += 1) {
+        const startX = x + 3 + col * shardStep + shardStep / 2;
+        const startY = y + 3 + row * shardStep + shardStep / 2;
+        const localX = startX - centerX;
+        const localY = startY - centerY;
+        const angle = Math.atan2(localY, localX) + Phaser.Math.FloatBetween(-0.42, 0.42);
+        const distance = Phaser.Math.Between(18, 42) + Math.hypot(localX, localY) * 0.7;
+        const shardColor = row === 0 && col % 2 === 0 ? 0xffffff : color;
+        const shardAlpha = shardColor === 0xffffff ? 0.35 : 0.96;
+        const shard = this.add
+          .rectangle(
+            startX,
+            startY,
+            Phaser.Math.Between(4, 7),
+            Phaser.Math.Between(4, 7),
+            shardColor,
+            shardAlpha,
+          )
+          .setDepth(22)
+          .setStrokeStyle(1, 0xffffff, shardColor === 0xffffff ? 0.08 : 0.14);
+
+        this.tweens.add({
+          targets: shard,
+          x: startX + Math.cos(angle) * distance,
+          y: startY + Math.sin(angle) * distance,
+          angle: Phaser.Math.Between(-160, 160),
+          alpha: 0,
+          scale: 0.2,
+          duration: Phaser.Math.Between(210, 290),
+          delay,
+          ease: "Cubic.easeOut",
+          onComplete: () => shard.destroy(),
+        });
+      }
+    }
   }
 
   private finishGame(): void {
@@ -658,6 +766,9 @@ export class TetrisScene extends Phaser.Scene {
   private renderBoard(): void {
     this.boardLayer.removeAll(true);
     this.board.forEach((row, y) => {
+      if (this.clearingRows.has(y)) {
+        return;
+      }
       row.forEach((value, x) => {
         if (value) {
           this.boardLayer.add(this.createBlock(x, y, value));
